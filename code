@@ -1,0 +1,265 @@
+import pandas as pd
+
+CSV_PATH = "/content/29a358a4-17d9-4af2-bd13-03198c45d04d.csv"
+
+df_raw = pd.read_csv(CSV_PATH)
+
+print("Rows:", len(df_raw))
+df_raw.head()
+
+list(df_raw.columns)
+
+import re
+import numpy as np
+
+df = df_raw.copy()
+
+def extract_primary_artist(s):
+    if pd.isna(s):
+        return None
+    s = str(s)
+
+    # Remove weird ways of ft
+    s = re.split(r'\s+(feat\.|Feat\.|FEAT\.|featuring|ft\.)\s+', s)[0]
+
+    s = re.split(r',|&', s)[0]
+
+    return s.strip()
+
+df["primary_artist"] = df["artist_names"].apply(extract_primary_artist)
+
+df[["artist_names", "primary_artist"]].head(10)
+
+rappers = [
+    "Drake", "Gunna", "Lil Wayne", "Don Toliver", "21 Savage",
+    "Travis Scott", "Future", "Lil Baby", "Kendrick Lamar",
+    "J. Cole", "Playboi Carti", "NAV", "Young Thug",
+    "Lil Uzi Vert", "Metro Boomin", "A$AP Rocky",
+    "Offset", "Quavo", "Lil Durk", "Tyler, The Creator"
+]
+
+df["primary_artist"] = df["primary_artist"].astype(str)
+
+lower_rappers = [a.lower() for a in rappers]
+df_rap = df[df["primary_artist"].str.lower().isin(lower_rappers)].copy()
+
+print("Rap tracks found:", len(df_rap))
+df_rap[["artist_names", "primary_artist", "track_name"]].head(10)
+
+audio_cols = [
+    "danceability", "energy", "speechiness", "acousticness",
+    "instrumentalness", "liveness", "valence", "loudness",
+    "tempo", "key", "mode"
+]
+
+# mak sure they're present
+available_audio_cols = [c for c in audio_cols if c in df_rap.columns]
+print("Audio features being used:", available_audio_cols)
+
+extra_numeric_cols = ["streams", "weeks_on_chart"]  # will be viewed as popularity
+extra_numeric_cols = [c for c in extra_numeric_cols if c in df_rap.columns]
+print("Extra numeric cols:", extra_numeric_cols)
+
+track_cols = ["primary_artist", "track_name"] + available_audio_cols + extra_numeric_cols
+
+df_tracks = df_rap[track_cols].copy()
+
+# Convert numerics
+for col in available_audio_cols + extra_numeric_cols:
+    df_tracks[col] = pd.to_numeric(df_tracks[col], errors="coerce")
+
+# drop rows that are missing things
+df_tracks = df_rap[track_cols].copy()
+
+# only drop tracks where ALL audio features are missing.
+df_tracks = df_tracks.dropna(subset=available_audio_cols, how="all")
+
+# Then fill remaining missing values with the median to keep a strong df
+for col in available_audio_cols + extra_numeric_cols:
+    df_tracks[col] = pd.to_numeric(df_tracks[col], errors="coerce")
+    df_tracks[col] = df_tracks[col].fillna(df_tracks[col].median())
+
+print("Tracks after cleaning:", len(df_tracks))
+df_tracks.head()
+
+agg_dict = {col: "mean" for col in available_audio_cols + extra_numeric_cols}
+
+df_artists = (
+    df_tracks
+    .groupby("primary_artist", as_index=False)
+    .agg(agg_dict)
+)
+
+df_artists.rename(columns={"primary_artist": "artist_name"}, inplace=True)
+
+print("Artists with aggregated features:", len(df_artists))
+df_artists.head()
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+base_audio_cols = [
+    "danceability", "energy", "speechiness", "acousticness",
+    "instrumentalness", "liveness", "valence", "loudness",
+    "tempo"
+]
+
+# Intersect with what we actually have
+artist_audio_cols = [c for c in base_audio_cols if c in df_artists.columns]
+
+artist_extra_cols = [c for c in ["streams", "weeks_on_chart"] if c in df_artists.columns]
+
+artist_feature_cols = artist_audio_cols + artist_extra_cols
+print("Artist feature columns (final):", artist_feature_cols)
+
+# 2) create X_artists df
+X_artists = df_artists[artist_feature_cols].copy()
+
+# 3) make sure its numerical and the NANS get replaced with the median
+for col in artist_feature_cols:
+    X_artists[col] = pd.to_numeric(X_artists[col], errors="coerce")
+    median_val = X_artists[col].median()
+    X_artists[col] = X_artists[col].fillna(median_val)
+
+print("\nNaNs per column AFTER median fill:")
+print(X_artists.isna().sum())
+
+# 4) if NaN still present place a 0 there
+X_artists = X_artists.fillna(0)
+
+print("\nTotal NaNs after final fill:", int(X_artists.isna().sum().sum()))
+
+# 5) Scale
+scaler_artists = StandardScaler()
+X_artists_scaled = scaler_artists.fit_transform(X_artists)
+
+# 6) Elbow plot
+def plot_elbow(X, max_k=10):
+    inertias = []
+    ks = range(2, max_k + 1)
+    for k in ks:
+        km = KMeans(n_clusters=k, random_state=42, n_init="auto")
+        km.fit(X)
+        inertias.append(km.inertia_)
+    plt.figure(figsize=(6, 4))
+    sns.lineplot(x=list(ks), y=inertias, marker="o")
+    plt.title("Elbow Plot (Artists)")
+    plt.xlabel("k")
+    plt.ylabel("Inertia")
+    plt.show()
+
+plot_elbow(X_artists_scaled)
+
+# 7) Use k = 5 clusters
+k_artists = 5
+km_artists = KMeans(n_clusters=k_artists, random_state=42, n_init="auto")
+df_artists["cluster"] = km_artists.fit_predict(X_artists_scaled)
+
+df_artists.sort_values(["cluster", "artist_name"]).head(20)
+
+for c in sorted(df_artists["cluster"].unique()):
+    subset = df_artists[df_artists["cluster"] == c].copy()
+    # Sort by streams if available, otherwise first feature
+    sort_col = "streams" if "streams" in df_artists.columns else artist_feature_cols[0]
+    subset = subset.sort_values(sort_col, ascending=False)
+
+    print(f"\n===== CLUSTER {c} — {len(subset)} artists =====")
+    for _, row in subset.iterrows():
+        stream_info = f" | streams≈{row['streams']:.0f}" if "streams" in row else ""
+        print(f"• {row['artist_name']}{stream_info}")
+
+from sklearn.metrics import pairwise_distances
+
+def recommend_artists(artist_name, df_artists, X_scaled, top_n=5):
+    matches = df_artists[df_artists["artist_name"].str.contains(artist_name, case=False, na=False)]
+    if matches.empty:
+        raise ValueError(f"No artist found matching: {artist_name}")
+
+    idx = matches.index[0]
+    base = df_artists.loc[idx]
+    base_cluster = int(base["cluster"])
+
+    print(f"Base artist: {base['artist_name']} (cluster {base_cluster})")
+
+    # Same cluster
+    same_cluster = df_artists[df_artists["cluster"] == base_cluster].copy()
+    same_indices = same_cluster.index.tolist()
+
+    # Distances in feature space
+    X_cluster = X_scaled[same_indices]
+    target_vec = X_scaled[df_artists.index.get_loc(idx):df_artists.index.get_loc(idx)+1]
+
+    dists = pairwise_distances(target_vec, X_cluster)[0]
+    same_cluster["distance"] = dists
+
+    # Exclude the base artist
+    same_cluster = same_cluster[same_cluster.index != idx]
+
+    return same_cluster.sort_values("distance").head(top_n)[["artist_name", "distance"]]
+
+# Example:
+recommend_artists("Drake", df_artists, X_artists_scaled, top_n=5)
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import pairwise_distances
+
+# Base audio features (no key/mode – we drop those)
+base_track_audio_cols = [
+    "danceability", "energy", "speechiness", "acousticness",
+    "instrumentalness", "liveness", "valence", "loudness",
+    "tempo"
+]
+
+track_audio_cols = [c for c in base_track_audio_cols if c in df_tracks.columns]
+track_extra_cols = [c for c in ["streams", "weeks_on_chart"] if c in df_tracks.columns]
+
+track_feature_cols = track_audio_cols + track_extra_cols
+print("Track feature columns (final):", track_feature_cols)
+
+# Build X for tracks
+X_tracks = df_tracks[track_feature_cols].copy()
+
+# Ensure numeric + median fill per column
+for col in track_feature_cols:
+    X_tracks[col] = pd.to_numeric(X_tracks[col], errors="coerce")
+    median_val = X_tracks[col].median()
+    X_tracks[col] = X_tracks[col].fillna(median_val)
+
+# Extra safety: fill any leftover NaNs with 0
+X_tracks = X_tracks.fillna(0)
+
+print("Total NaNs in X_tracks after fill:", int(X_tracks.isna().sum().sum()))
+
+# Scale
+scaler_tracks = StandardScaler()
+X_tracks_scaled = scaler_tracks.fit_transform(X_tracks)
+
+def recommend_tracks(track_name, df_tracks, X_scaled, top_n=10):
+    matches = df_tracks[df_tracks["track_name"].str.contains(track_name, case=False, na=False)]
+    if matches.empty:
+        raise ValueError(f"No track found matching: {track_name}")
+
+    idx = matches.index[0]
+    base = df_tracks.loc[idx]
+    print(f"Base track: {base['track_name']} — {base['primary_artist']}")
+
+    # Locate the row in X_scaled corresponding to this index
+    target_pos = df_tracks.index.get_loc(idx)
+    target_vec = X_scaled[target_pos:target_pos+1]
+
+    dists = pairwise_distances(target_vec, X_scaled)[0]
+
+    df_copy = df_tracks.copy()
+    df_copy["distance"] = dists
+
+    # Exclude base track
+    df_copy = df_copy[df_copy.index != idx]
+
+    return df_copy.sort_values("distance").head(top_n)[
+        ["track_name", "primary_artist", "distance"]
+    ]
+
+# Example: use a track you know is in the data
+recommend_tracks("Hotline Bling", df_tracks, X_tracks_scaled, top_n=10)
